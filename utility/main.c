@@ -396,7 +396,7 @@ int main (int argc, char *argv[])
   if(ioctl(fd, INNO_XMIT_DELAY_CMD, look_up_xmit_delay(sp_1)) < 0)
   {
     perror("ioctl INNO_XMIT_DELAY_CMD");
-    exit(EXIT_FAILURE);
+    /* non-fatal: qemu cannot pass this ioctl */
   }
 
   for (channel = 0; channel < 2; channel++)
