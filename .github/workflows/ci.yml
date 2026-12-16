@@ -1,0 +1,125 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      kernel_release:
+        description: "Pi kernel to build for (output of `uname -r`, e.g. 6.8.0-1017-raspi). Empty = latest linux-raspi."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Native arm64 runner so the kernel headers' host tools (modpost, fixdep) run without emulation.
+    runs-on: ubuntu-24.04-arm
+    outputs:
+      kernel_release: ${{ steps.kernel.outputs.release }}
+      bundle: ${{ steps.package.outputs.bundle }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve kernel release
+        id: kernel
+        env:
+          REQUESTED: ${{ inputs.kernel_release }}
+        run: |
+          sudo apt-get update
+          if [ -n "$REQUESTED" ]; then
+            KVER="$REQUESTED"
+          else
+            KVER=$(apt-cache depends linux-headers-raspi \
+              | awk '/Depends: linux-headers-[0-9]/ {sub("linux-headers-", "", $2); print $2; exit}')
+          fi
+          if [ -z "$KVER" ]; then
+            echo "::error::Could not resolve a linux-raspi kernel release"
+            exit 1
+          fi
+          echo "Building for kernel $KVER"
+          echo "release=$KVER" >> "$GITHUB_OUTPUT"
+
+      - name: Install build dependencies
+        env:
+          KVER: ${{ steps.kernel.outputs.release }}
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            build-essential "linux-headers-$KVER" \
+            gcc-x86-64-linux-gnu libc6-dev-amd64-cross
+
+      - name: Build kernel module
+        env:
+          KVER: ${{ steps.kernel.outputs.release }}
+        # driver/Makefile uses $PWD for M=, so cd rather than make -C.
+        working-directory: driver
+        run: |
+          make KVERSION="$KVER" KERNEL_SRC="/usr/src/linux-headers-$KVER"
+          modinfo emuc2socketcan.ko
+
+      # Innodisk only ships an x86-64 libemuc, so the daemon runs on the Pi under qemu-x86_64-static.
+      - name: Build daemon (x86-64)
+        run: |
+          make -C utility CC="x86_64-linux-gnu-gcc -std=gnu99"
+          file utility/emucd_64
+
+      - name: Package
+        id: package
+        env:
+          KVER: ${{ steps.kernel.outputs.release }}
+        run: |
+          BUNDLE="emuccan-b202-$KVER"
+          mkdir -p "dist/$BUNDLE"
+          cp driver/emuc2socketcan.ko utility/emucd_64 \
+             emuccan.service emuccan.udev emuccan.conf emuccan.default \
+             "dist/$BUNDLE/"
+          tar -C dist -czf "dist/$BUNDLE.tar.gz" "$BUNDLE"
+          (cd dist && sha256sum "$BUNDLE.tar.gz" > "$BUNDLE.tar.gz.sha256")
+          echo "bundle=$BUNDLE" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.bundle }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !startsWith(github.event.head_commit.message, 'bump:')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Bump version and changelog
+        id: cz
+        uses: commitizen-tools/commitizen-action@0.27.1
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          changelog_increment_filename: body.md
+
+      - uses: actions/download-artifact@v4
+        if: steps.cz.outputs.version != steps.cz.outputs.previous_version
+        with:
+          name: ${{ needs.build.outputs.bundle }}
+          path: dist
+
+      - name: Publish GitHub release
+        if: steps.cz.outputs.version != steps.cz.outputs.previous_version
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.cz.outputs.version }}
+          name: v${{ steps.cz.outputs.version }} (${{ needs.build.outputs.kernel_release }})
+          body_path: body.md
+          files: |
+            dist/*.tar.gz
+            dist/*.sha256
