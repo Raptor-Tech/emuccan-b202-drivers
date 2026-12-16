@@ -7,9 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       kernel_release:
-        description: "Pi kernel to build for (output of `uname -r`, e.g. 6.8.0-1017-raspi). Empty = latest linux-raspi."
+        description: "Pi kernel to build for (output of `uname -r` on the Pi). Empty = PI_KERNEL."
         required: false
         default: ""
+
+env:
+  # Must equal `uname -r` on the target Pi; update when the Pi's kernel is upgraded.
+  PI_KERNEL: 6.8.0-1064-raspi
 
 permissions:
   contents: read
@@ -27,17 +31,11 @@ jobs:
       - name: Resolve kernel release
         id: kernel
         env:
-          REQUESTED: ${{ inputs.kernel_release }}
+          KVER: ${{ inputs.kernel_release || env.PI_KERNEL }}
         run: |
           sudo apt-get update
-          if [ -n "$REQUESTED" ]; then
-            KVER="$REQUESTED"
-          else
-            KVER=$(apt-cache depends linux-headers-raspi \
-              | awk '/Depends: linux-headers-[0-9]/ {sub("linux-headers-", "", $2); print $2; exit}')
-          fi
-          if [ -z "$KVER" ]; then
-            echo "::error::Could not resolve a linux-raspi kernel release"
+          if ! apt-cache show "linux-headers-$KVER" >/dev/null 2>&1; then
+            echo "::error::linux-headers-$KVER is not in the Ubuntu archive (likely superseded); upgrade the Pi and update PI_KERNEL"
             exit 1
           fi
           echo "Building for kernel $KVER"
